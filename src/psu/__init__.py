@@ -3,6 +3,7 @@
 from .union import (
     advance,
     evaluate_quorum,
+    fold_tag,
     fold_tags,
     merge_shards,
     new_context,
@@ -14,6 +15,7 @@ from .union import (
 
 __all__ = [
     "parse_manifest",
+    "fold_tag",
     "fold_tags",
     "shard_index",
     "merge_shards",

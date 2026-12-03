@@ -15,16 +15,22 @@ MAX_TAGS_PER_SHARD = 256
 MAX_REPLICAS = 16
 _HEX = frozenset("0123456789abcdef")
 _PEER_CHARS = frozenset(string.ascii_lowercase + string.digits + "-_.")
+_SEPARATORS = frozenset("-_.")
 
 
 def _canon_tag(tag):
-    """Fold one opaque tag into lowercase hex, or None."""
+    """Fold one opaque tag into lowercase hex, or None.
+
+    Whitespace is stripped, the tag is lowercased, the ``0x`` prefix is
+    rejected and only even-length hexadecimal strings survive. The exact
+    declared width is enforced by :func:`fold_tag`.
+    """
     if not isinstance(tag, str):
         return None
-    text = tag.strip()
-    if text[:2].lower() == "0x":
+    text = tag.strip().lower()
+    if not text or text.startswith("0x"):
         return None
-    if not 8 <= len(text) <= 64 or len(text) % 2:
+    if len(text) % 2:
         return None
     for ch in text:
         if ch not in _HEX:
@@ -35,7 +41,7 @@ def _canon_tag(tag):
 def fold_tag(tag, tag_length):
     """Fold a tag that must have the declared width."""
     canon = _canon_tag(tag)
-    if canon is None or len(canon) < tag_length:
+    if canon is None or len(canon) != tag_length:
         return None
     return canon
 
@@ -54,11 +60,9 @@ def fold_tags(tags, tag_length):
 
 
 def _peer_ok(peer):
-    if not isinstance(peer, str) or not 1 <= len(peer) <= 63:
+    if not isinstance(peer, str) or not peer:
         return False
-    if peer[0] not in _PEER_CHARS or peer[-1] not in _PEER_CHARS:
-        return False
-    if peer[0] in "-_." or peer[-1] in "-_.":
+    if peer[0] in _SEPARATORS or peer[-1] in _SEPARATORS:
         return False
     return all(ch in _PEER_CHARS for ch in peer)
 
@@ -67,10 +71,10 @@ def parse_manifest(raw):
     """Parse one union manifest into a canonical record."""
     if not isinstance(raw, dict):
         return None
-    if not str(raw.get("version", "")).startswith("psu"):
+    if raw.get("version") != VERSION:
         return None
     rnd = raw.get("round")
-    if not isinstance(rnd, int) or rnd < 0:
+    if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd < 1:
         return None
     tag_length = raw.get("tag_length")
     if tag_length not in TAG_LENGTHS:
@@ -115,7 +119,7 @@ def shard_index(tag, replicas):
     if not 1 <= replicas <= MAX_REPLICAS:
         return None
     digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
-    return int(digest[:8], 16) % (replicas + 1)
+    return int(digest[:8], 16) % replicas
 
 
 def merge_shards(shards):
@@ -124,7 +128,7 @@ def merge_shards(shards):
         return None
     union = set()
     per_shard = {}
-    total = 0
+    occurrences = 0
     for shard in shards:
         if not isinstance(shard, dict):
             return None
@@ -139,11 +143,12 @@ def merge_shards(shards):
                 return None
             folded.append(canon)
         per_shard[peer] = len(set(folded))
-        total += len(folded)
+        occurrences += len(folded)
         union.update(folded)
+    union_size = len(union)
     return {
-        "union_size": total,
-        "duplicates": total - len(union),
+        "union_size": union_size,
+        "duplicates": occurrences - union_size,
         "per_shard": per_shard,
         "tags": sorted(union),
     }
@@ -161,16 +166,16 @@ def evaluate_quorum(manifest, policy=None):
     required = quorum
     if isinstance(policy, dict):
         floor = policy.get("min_quorum")
-        _ = floor
-    if len(shards) < required:
-        return {"allowed": False, "reason": "quorum-short", "required": required}
-    if isinstance(policy, dict):
+        if isinstance(floor, int) and not isinstance(floor, bool):
+            required = max(required, floor)
         cap = policy.get("max_shards")
         if isinstance(cap, int) and not isinstance(cap, bool) and len(shards) > cap:
             return {"allowed": False, "reason": "too-many-shards", "required": required}
         want = policy.get("require_tag_length")
         if want is not None and want != manifest.get("tag_length"):
             return {"allowed": False, "reason": "tag-length-mismatch", "required": required}
+    if len(shards) < required:
+        return {"allowed": False, "reason": "quorum-short", "required": required}
     return {"allowed": True, "reason": "ok", "required": required}
 
 
@@ -205,7 +210,7 @@ def advance(ctx, stage, payload=None):
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
     current = STAGES.index(ctx["stage"]) if ctx.get("stage") in STAGES else -1
-    if STAGES.index(stage) <= current:
+    if STAGES.index(stage) != current + 1:
         ctx["audit"].append("out-of-order:" + str(stage))
         return False
     if not isinstance(payload, dict):
@@ -223,19 +228,24 @@ def advance(ctx, stage, payload=None):
 
 
 def rollback(ctx, reason="rollback"):
-    """Restore the most recent stage checkpoint."""
-    if not isinstance(ctx, dict):
+    """Restore the most recent successful stage checkpoint.
+
+    A late rollback can never erase a published result, because the
+    published stage itself is the most recent checkpoint at that point.
+    """
+    if not isinstance(ctx, dict) or not isinstance(ctx.get("checkpoint"), dict):
         return None
-    ctx["stage"] = "received"
-    ctx["manifest"] = None
-    ctx["merged"] = None
-    ctx["published"] = None
+    snap = ctx["checkpoint"]
+    ctx["stage"] = snap.get("stage")
+    ctx["manifest"] = copy.deepcopy(snap.get("manifest"))
+    ctx["merged"] = copy.deepcopy(snap.get("merged"))
+    ctx["published"] = copy.deepcopy(snap.get("published"))
     ctx["audit"].append("rollback:" + str(reason))
     return ctx
 
 
 def _fingerprint(manifest, union_size):
-    tags = [tag for shard in manifest["shards"] for tag in shard["tags"]]
+    tags = sorted({tag for shard in manifest["shards"] for tag in shard["tags"]})
     payload = {
         "version": manifest["version"],
         "round": manifest["round"],
